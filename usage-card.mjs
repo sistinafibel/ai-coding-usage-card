@@ -67,13 +67,24 @@ const j = async (r) => { if (!r.ok) throw new Error(`${r.status} ${await r.text(
 // --- usage data (this device, from local ccusage logs) ---
 const local = JSON.parse(sh(`"${NPX}" -y ccusage@latest --json`, true));
 
+/**
+ * ccusage 일별 항목에서 날짜 키를 꺼낸다.
+ * 하위 명령마다 필드 이름이 달라서(Claude 계열은 `period`, `codex` 는 `date`) 둘 다 본다.
+ * @param {{period?: string, date?: string}} x ccusage `daily --json` 의 항목 하나
+ * @returns {string|undefined} `YYYY-MM-DD` 형식의 날짜, 없으면 undefined
+ */
+const dayKeyOf = (x) => x.period ?? x.date;
+
 const toolDailyOf = (cmd) => {
   try {
     const d = JSON.parse(sh(`"${NPX}" -y ccusage@latest ${cmd} daily --json`));
     const out = {};
     for (const x of d.daily || []) {
+      const key = dayKeyOf(x);
+      // 날짜가 없는 항목은 건너뛴다. 넣으면 모든 날이 키 하나에 덮어써진다.
+      if (!key) continue;
       const c = x.costUSD ?? x.totalCost ?? 0;
-      if (c > 0) out[x.period] = c;
+      if (c > 0) out[key] = c;
     }
     return out;
   } catch { return {}; }
@@ -85,9 +96,26 @@ const ref = await j(await api(`repos/${REPO}/git/ref/heads/main`));
 const baseCommit = await j(await api(`repos/${REPO}/git/commits/${ref.object.sha}`));
 const repoTree = await j(await api(`repos/${REPO}/git/trees/${baseCommit.tree.sha}?recursive=1`));
 const entries = repoTree.tree.filter((x) => x.type === 'blob' && x.path.startsWith(`${DIR}/devices/`) && x.path.endsWith('.json'));
+/**
+ * 예전 버전이 Codex 날짜를 읽지 못해 저장한 `"undefined"` 날짜 키.
+ * 여러 날의 금액이 이 키 하나에 덮어써져 있으므로 값으로 믿을 수 없다.
+ */
+const BROKEN_DAY_KEY = 'undefined';
+
+/**
+ * 저장된 장부의 toolDaily 에서 `"undefined"` 날짜 키를 뺀 새 객체를 만든다.
+ * 다른 기기의 장부 파일은 그대로 두고, 메모리에서만 걸러 병합과 합산에 쓰지 않게 한다.
+ * 이 기기의 장부는 걸러진 값으로 다시 쓰이므로 다음 커밋부터 키가 사라진다.
+ * @param {Record<string, Record<string, number>>|undefined} td 도구 이름별 날짜별 금액
+ * @returns {Record<string, Record<string, number>>|undefined} 걸러진 새 객체, 입력이 없으면 undefined
+ */
+const cleanToolDaily = (td) => td && Object.fromEntries(Object.entries(td).map(([name, days]) =>
+  [name, Object.fromEntries(Object.entries(days || {}).filter(([day]) => day !== BROKEN_DAY_KEY))]));
+
 const snapshots = await Promise.all(entries.map(async ({ sha }) => {
   const blob = await j(await api(`repos/${REPO}/git/blobs/${sha}`));
-  return JSON.parse(Buffer.from(blob.content, 'base64').toString('utf8'));
+  const snap = JSON.parse(Buffer.from(blob.content, 'base64').toString('utf8'));
+  return snap.toolDaily ? { ...snap, toolDaily: cleanToolDaily(snap.toolDaily) } : snap;
 }));
 const old = snapshots.find((x) => x.device === DEVICE);
 
